@@ -30,6 +30,7 @@ type application struct {
 	driveCombo         uintptr
 	mountButton        uintptr
 	statusLabel        uintptr
+	detailsLabel       uintptr
 	sourceEdit         uintptr
 	sourceBrowse       uintptr
 	targetEdit         uintptr
@@ -107,9 +108,9 @@ func runUI() error {
 		uintptr(unsafe.Pointer(title)),
 		wsCaption|wsSysMenu|wsMinimizeBox,
 		80,
-		60,
+		40,
 		900,
-		770,
+		890,
 		0,
 		0,
 		instance,
@@ -189,92 +190,97 @@ func (app *application) createControls() error {
 		return app.createControl(className, text, style, exStyle, x, y, width, height, id)
 	}
 
-	if _, err = create("STATIC", "警告：EFI 文件与系统启动有关。请核对磁盘编号和名称，操作前备份重要数据。", wsChild|wsVisible, 0, 20, 15, 840, 30, 0); err != nil {
+	if _, err = create("STATIC", "警告：EFI 文件与系统启动有关。请先核对“该磁盘上的卷”是否为你要改的那块硬盘，并备份重要数据。", wsChild|wsVisible, 0, 20, 12, 840, 34, 0); err != nil {
 		return err
 	}
-	if _, err = create("BUTTON", "1. 选择并挂载 EFI 分区", wsChild|wsVisible|bsGroupBox, 0, 20, 52, 840, 145, 0); err != nil {
+	if _, err = create("BUTTON", "1. 选择并挂载 EFI 分区", wsChild|wsVisible|bsGroupBox, 0, 20, 52, 840, 212, 0); err != nil {
 		return err
 	}
-	if _, err = create("STATIC", "EFI 分区：", wsChild|wsVisible, 0, 40, 88, 90, 24, 0); err != nil {
+	if _, err = create("STATIC", "EFI 分区：", wsChild|wsVisible, 0, 40, 86, 90, 24, 0); err != nil {
 		return err
 	}
-	app.partitionCombo, err = create("COMBOBOX", "", wsChild|wsVisible|wsTabStop|wsVScroll|cbsDropDownList, 0, 135, 82, 555, 300, idPartitionCombo)
+	app.partitionCombo, err = create("COMBOBOX", "", wsChild|wsVisible|wsTabStop|wsVScroll|cbsDropDownList, 0, 135, 80, 555, 300, idPartitionCombo)
 	if err != nil {
 		return err
 	}
-	app.refreshButton, err = create("BUTTON", "刷新磁盘", wsChild|wsVisible|wsTabStop, 0, 705, 79, 115, 32, idRefreshButton)
+	sendMessage.Call(app.partitionCombo, cbSetDroppedWidth, 980, 0)
+	app.refreshButton, err = create("BUTTON", "刷新磁盘", wsChild|wsVisible|wsTabStop, 0, 705, 77, 115, 32, idRefreshButton)
 	if err != nil {
 		return err
 	}
-	if _, err = create("STATIC", "挂载盘符：", wsChild|wsVisible, 0, 40, 128, 90, 24, 0); err != nil {
+	if _, err = create("STATIC", "挂载盘符：", wsChild|wsVisible, 0, 40, 126, 90, 24, 0); err != nil {
 		return err
 	}
-	app.driveCombo, err = create("COMBOBOX", "", wsChild|wsVisible|wsTabStop|wsVScroll|cbsDropDownList, 0, 135, 121, 90, 300, idDriveCombo)
+	app.driveCombo, err = create("COMBOBOX", "", wsChild|wsVisible|wsTabStop|wsVScroll|cbsDropDownList, 0, 135, 119, 90, 300, idDriveCombo)
 	if err != nil {
 		return err
 	}
-	app.mountButton, err = create("BUTTON", "挂载 / 打开 EFI", wsChild|wsVisible|wsTabStop, 0, 245, 118, 150, 34, idMountButton)
+	app.mountButton, err = create("BUTTON", "挂载 / 打开 EFI", wsChild|wsVisible|wsTabStop, 0, 245, 116, 150, 34, idMountButton)
 	if err != nil {
 		return err
 	}
-	app.statusLabel, err = create("STATIC", "正在检测 EFI 分区…", wsChild|wsVisible, 0, 40, 160, 780, 26, 0)
+	app.detailsLabel, err = create("STATIC", "正在检测 EFI 分区…", wsChild|wsVisible, 0, 40, 156, 790, 100, 0)
 	if err != nil {
 		return err
 	}
-
-	if _, err = create("BUTTON", "2. 上传文件夹", wsChild|wsVisible|bsGroupBox, 0, 20, 210, 840, 160, 0); err != nil {
-		return err
-	}
-	if _, err = create("STATIC", "来源文件夹：", wsChild|wsVisible, 0, 40, 247, 110, 24, 0); err != nil {
-		return err
-	}
-	app.sourceEdit, err = create("EDIT", "", wsChild|wsVisible|wsTabStop|wsBorder|esAutoHScroll, wsExClientEdge, 155, 241, 490, 27, idSourceEdit)
-	if err != nil {
-		return err
-	}
-	app.sourceBrowse, err = create("BUTTON", "选择文件夹…", wsChild|wsVisible|wsTabStop, 0, 660, 238, 160, 32, idSourceBrowse)
-	if err != nil {
-		return err
-	}
-	if _, err = create("STATIC", "目标相对目录：", wsChild|wsVisible, 0, 40, 287, 110, 24, 0); err != nil {
-		return err
-	}
-	app.targetEdit, err = create("EDIT", `EFI\Uploads`, wsChild|wsVisible|wsTabStop|wsBorder|esAutoHScroll, wsExClientEdge, 155, 281, 490, 27, idTargetEdit)
-	if err != nil {
-		return err
-	}
-	if _, err = create("STATIC", "默认上传到 EFI\\Uploads\\来源文件夹名。目标目录留空表示 EFI 根目录。", wsChild|wsVisible, 0, 155, 319, 490, 30, 0); err != nil {
-		return err
-	}
-	app.uploadButton, err = create("BUTTON", "开始上传", wsChild|wsVisible|wsTabStop, 0, 660, 310, 160, 36, idUploadButton)
+	app.statusLabel, err = create("STATIC", "状态：尚未挂载", wsChild|wsVisible, 0, 20, 270, 840, 22, 0)
 	if err != nil {
 		return err
 	}
 
-	if _, err = create("BUTTON", "3. 删除通过本程序上传的文件夹（仅显示当前 EFI 卷）", wsChild|wsVisible|bsGroupBox, 0, 20, 385, 840, 180, 0); err != nil {
+	if _, err = create("BUTTON", "2. 上传文件夹", wsChild|wsVisible|bsGroupBox, 0, 20, 300, 840, 160, 0); err != nil {
 		return err
 	}
-	app.uploadedList, err = create("LISTBOX", "", wsChild|wsVisible|wsTabStop|wsBorder|wsVScroll|wsHScroll|lbsNotify|lbsNoIntegralHeight, wsExClientEdge, 40, 415, 600, 130, idUploadedList)
+	if _, err = create("STATIC", "来源文件夹：", wsChild|wsVisible, 0, 40, 337, 110, 24, 0); err != nil {
+		return err
+	}
+	app.sourceEdit, err = create("EDIT", "", wsChild|wsVisible|wsTabStop|wsBorder|esAutoHScroll, wsExClientEdge, 155, 331, 490, 27, idSourceEdit)
 	if err != nil {
 		return err
 	}
-	app.deleteFolderButton, err = create("BUTTON", "删除选中文件夹", wsChild|wsVisible|wsTabStop, 0, 660, 415, 160, 36, idDeleteFolderButton)
+	app.sourceBrowse, err = create("BUTTON", "选择文件夹…", wsChild|wsVisible|wsTabStop, 0, 660, 328, 160, 32, idSourceBrowse)
 	if err != nil {
 		return err
 	}
-	if _, err = create("STATIC", "从左侧列表选择后删除。\r\n将删除整个文件夹及其内容，\r\n操作不可撤销。", wsChild|wsVisible, 0, 660, 465, 160, 66, 0); err != nil {
+	if _, err = create("STATIC", "目标相对目录：", wsChild|wsVisible, 0, 40, 377, 110, 24, 0); err != nil {
+		return err
+	}
+	app.targetEdit, err = create("EDIT", `EFI\Uploads`, wsChild|wsVisible|wsTabStop|wsBorder|esAutoHScroll, wsExClientEdge, 155, 371, 490, 27, idTargetEdit)
+	if err != nil {
+		return err
+	}
+	if _, err = create("STATIC", "默认上传到 EFI\\Uploads\\来源文件夹名。目标目录留空表示 EFI 根目录。", wsChild|wsVisible, 0, 155, 409, 490, 30, 0); err != nil {
+		return err
+	}
+	app.uploadButton, err = create("BUTTON", "开始上传", wsChild|wsVisible|wsTabStop, 0, 660, 400, 160, 36, idUploadButton)
+	if err != nil {
 		return err
 	}
 
-	if _, err = create("BUTTON", "操作日志", wsChild|wsVisible|bsGroupBox, 0, 20, 580, 840, 150, 0); err != nil {
+	if _, err = create("BUTTON", "3. 删除通过本程序上传的文件夹（仅显示当前 EFI 卷）", wsChild|wsVisible|bsGroupBox, 0, 20, 470, 840, 180, 0); err != nil {
 		return err
 	}
-	app.logEdit, err = create("EDIT", "", wsChild|wsVisible|wsBorder|wsVScroll|esMultiline|esAutoVScroll|esReadOnly, wsExClientEdge, 35, 605, 810, 105, idLogEdit)
+	app.uploadedList, err = create("LISTBOX", "", wsChild|wsVisible|wsTabStop|wsBorder|wsVScroll|wsHScroll|lbsNotify|lbsNoIntegralHeight, wsExClientEdge, 40, 500, 600, 130, idUploadedList)
+	if err != nil {
+		return err
+	}
+	app.deleteFolderButton, err = create("BUTTON", "删除选中文件夹", wsChild|wsVisible|wsTabStop, 0, 660, 500, 160, 36, idDeleteFolderButton)
+	if err != nil {
+		return err
+	}
+	if _, err = create("STATIC", "从左侧列表选择后删除。\r\n将删除整个文件夹及其内容，\r\n操作不可撤销。", wsChild|wsVisible, 0, 660, 550, 160, 66, 0); err != nil {
+		return err
+	}
+
+	if _, err = create("BUTTON", "操作日志", wsChild|wsVisible|bsGroupBox, 0, 20, 658, 840, 150, 0); err != nil {
+		return err
+	}
+	app.logEdit, err = create("EDIT", "", wsChild|wsVisible|wsBorder|wsVScroll|esMultiline|esAutoVScroll|esReadOnly, wsExClientEdge, 35, 683, 810, 105, idLogEdit)
 	if err != nil {
 		return err
 	}
 
-	app.logText = "程序已就绪。请根据磁盘编号和磁盘名称选择目标 EFI 分区。"
+	app.logText = "程序已就绪。请先查看“该磁盘上的卷”，确认 EFI 分区属于你要修改的那块硬盘。"
 	app.setText(app.logEdit, app.logText)
 	if app.historyErr != nil {
 		app.appendLog(app.historyErr.Error())
@@ -312,13 +318,13 @@ func (app *application) refreshPartitions(showResult bool) {
 	if app.root != "" || app.busy {
 		return
 	}
-	app.setText(app.statusLabel, "正在检测 EFI 分区，请稍候…")
+	app.setText(app.detailsLabel, "正在检测 EFI 分区，请稍候…")
 	app.partitions = nil
 	sendMessage.Call(app.partitionCombo, cbResetContent, 0, 0)
 	app.populateDriveLetters()
 	partitions, err := enumerateEFIPartitions()
 	if err != nil {
-		app.setText(app.statusLabel, "EFI 分区检测失败，可点击“刷新磁盘”重试。")
+		app.setText(app.detailsLabel, "EFI 分区检测失败。")
 		app.appendLog(err.Error())
 		if showResult {
 			showMessage(app.hwnd, err.Error(), "检测失败", mbOK|mbIconError)
@@ -336,7 +342,7 @@ func (app *application) refreshPartitions(showResult bool) {
 		}
 	}
 	if len(partitions) == 0 {
-		app.setText(app.statusLabel, "未检测到 EFI 系统分区。请确认磁盘使用 GPT 分区表。")
+		app.setText(app.detailsLabel, "未检测到 EFI 系统分区。请确认磁盘使用 GPT 分区表。")
 		app.appendLog("未检测到 EFI 系统分区")
 		if showResult {
 			showMessage(app.hwnd, "未检测到 EFI 系统分区。请检查磁盘连接和 GPT 分区类型。", "没有可用分区", mbOK|mbIconInfo)
@@ -389,9 +395,10 @@ func (app *application) selectedPartition() (efiPartition, bool) {
 func (app *application) updatePartitionDetails() {
 	partition, ok := app.selectedPartition()
 	if !ok {
+		app.setText(app.detailsLabel, "尚未选择 EFI 分区。")
 		return
 	}
-	app.setText(app.statusLabel, partition.details())
+	app.setText(app.detailsLabel, partition.details())
 	app.updateControls()
 }
 

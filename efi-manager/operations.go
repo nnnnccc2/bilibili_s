@@ -18,15 +18,21 @@ import (
 )
 
 type efiPartition struct {
-	DiskNumber      int    `json:"DiskNumber"`
-	PartitionNumber int    `json:"PartitionNumber"`
-	DiskName        string `json:"DiskName"`
-	Size            uint64 `json:"Size"`
-	DriveLetter     string `json:"DriveLetter"`
-	FileSystem      string `json:"FileSystem"`
-	FreeSpace       uint64 `json:"FreeSpace"`
-	VolumePath      string `json:"VolumePath"`
-	IsSystem        bool   `json:"IsSystem"`
+	DiskNumber      int      `json:"DiskNumber"`
+	PartitionNumber int      `json:"PartitionNumber"`
+	DiskName        string   `json:"DiskName"`
+	DiskSerial      string   `json:"DiskSerial"`
+	DiskSize        uint64   `json:"DiskSize"`
+	BusType         string   `json:"BusType"`
+	PartitionStyle  string   `json:"PartitionStyle"`
+	Size            uint64   `json:"Size"`
+	DriveLetter     string   `json:"DriveLetter"`
+	FileSystem      string   `json:"FileSystem"`
+	FreeSpace       uint64   `json:"FreeSpace"`
+	VolumePath      string   `json:"VolumePath"`
+	IsSystem        bool     `json:"IsSystem"`
+	IsWindowsDisk   bool     `json:"IsWindowsDisk"`
+	DiskVolumes     []string `json:"DiskVolumes"`
 }
 
 type volumeInfo struct {
@@ -44,27 +50,54 @@ type uploadPlan struct {
 
 const powershellEFIPartitionQuery = `
 $ErrorActionPreference = 'Stop'
+$systemDriveLetter = ''
+if ($env:SystemDrive) { $systemDriveLetter = $env:SystemDrive.TrimEnd(':') }
+$systemDisk = -1
+if ($systemDriveLetter) {
+    try {
+        $systemPartition = Get-Partition -DriveLetter $systemDriveLetter -ErrorAction Stop
+        $systemDisk = [int]$systemPartition.DiskNumber
+    } catch { $systemDisk = -1 }
+}
 $partitions = @(Get-Partition | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' })
 $items = @($partitions | ForEach-Object {
-    $disk = $_ | Get-Disk
-    $volume = $_ | Get-Volume -ErrorAction SilentlyContinue
+    $disk = Get-Disk -Number $_.DiskNumber -ErrorAction SilentlyContinue
+    $volume = Get-Volume -Partition $_ -ErrorAction SilentlyContinue
     $volumePath = [string]$volume.Path
     if (-not $volumePath) {
         $volumePath = [string]($_.AccessPaths | Where-Object { $_ -like '\\?\Volume{*}' } | Select-Object -First 1)
+    }
+    $volumeTexts = @()
+    foreach ($sibling in @(Get-Partition -DiskNumber $_.DiskNumber -ErrorAction SilentlyContinue)) {
+        if ($sibling.DriveLetter) {
+            $siblingVolume = Get-Volume -Partition $sibling -ErrorAction SilentlyContinue
+            $label = ''
+            if ($siblingVolume -and $siblingVolume.FileSystemLabel) { $label = [string]$siblingVolume.FileSystemLabel }
+            $entry = ([string]$sibling.DriveLetter) + ':'
+            if ($label) { $entry = $entry + ' ' + $label }
+            if ($sibling.DriveLetter -eq $systemDriveLetter) { $entry = $entry + ' (系统盘)' }
+            $volumeTexts += $entry
+        }
     }
     [PSCustomObject]@{
         DiskNumber = [int]$_.DiskNumber
         PartitionNumber = [int]$_.PartitionNumber
         DiskName = [string]$disk.FriendlyName
+        DiskSerial = [string]$disk.SerialNumber
+        DiskSize = [uint64]$disk.Size
+        BusType = [string]$disk.BusType
+        PartitionStyle = [string]$disk.PartitionStyle
         Size = [uint64]$_.Size
         DriveLetter = [string]$_.DriveLetter
         FileSystem = [string]$volume.FileSystem
         FreeSpace = [uint64]$volume.SizeRemaining
         VolumePath = $volumePath
         IsSystem = [bool]$_.IsSystem
+        IsWindowsDisk = ([int]$_.DiskNumber -eq $systemDisk)
+        DiskVolumes = @($volumeTexts)
     }
 })
-ConvertTo-Json -InputObject @($items) -Compress
+ConvertTo-Json -InputObject @($items) -Compress -Depth 5
 `
 
 func enumerateEFIPartitions() ([]efiPartition, error) {
@@ -98,32 +131,57 @@ func enumerateEFIPartitions() ([]efiPartition, error) {
 func (partition efiPartition) summary() string {
 	name := strings.TrimSpace(partition.DiskName)
 	if name == "" {
-		name = "未知磁盘"
+		name = "未知磁盘型号"
 	}
-	fileSystem := partition.FileSystem
-	if fileSystem == "" {
-		fileSystem = "未知格式"
+	volumes := "该盘无盘符"
+	if len(partition.DiskVolumes) > 0 {
+		volumes = "该盘 " + strings.Join(partition.DiskVolumes, ", ")
 	}
-	state := "未挂载"
+	state := "EFI 未挂载"
 	if partition.DriveLetter != "" {
-		state = "现有盘符 " + strings.ToUpper(partition.DriveLetter) + ":"
+		state = "EFI 盘符 " + strings.ToUpper(partition.DriveLetter) + ":"
 	}
 	if partition.IsSystem {
 		state += " · 当前系统"
 	}
-	return fmt.Sprintf("磁盘 %d · 分区 %d · %s · %s · %s · %s", partition.DiskNumber, partition.PartitionNumber, name, formatBytes(partition.Size), fileSystem, state)
+	return fmt.Sprintf("磁盘 %d · 分区 %d · %s · %s · %s · %s", partition.DiskNumber, partition.PartitionNumber, name, volumes, formatBytes(partition.Size), state)
 }
 
 func (partition efiPartition) details() string {
 	name := strings.TrimSpace(partition.DiskName)
 	if name == "" {
-		name = "未知磁盘"
+		name = "未知磁盘型号"
 	}
-	system := ""
+	busType := partition.BusType
+	if busType == "" {
+		busType = "未知接口"
+	}
+	style := partition.PartitionStyle
+	if style == "" {
+		style = "未知"
+	}
+	serial := strings.TrimSpace(partition.DiskSerial)
+	if serial == "" {
+		serial = "未提供"
+	}
+	volumes := "无带盘符的卷"
+	if len(partition.DiskVolumes) > 0 {
+		volumes = strings.Join(partition.DiskVolumes, "、")
+	}
+	fileSystem := partition.FileSystem
+	if fileSystem == "" {
+		fileSystem = "未知格式"
+	}
+	efiState := "未挂载"
+	if partition.DriveLetter != "" {
+		efiState = "已有盘符 " + strings.ToUpper(partition.DriveLetter) + ":"
+	}
 	if partition.IsSystem {
-		system = "，当前系统 EFI"
+		efiState += "，当前系统启动分区"
 	}
-	return fmt.Sprintf("磁盘 %d（%s）· 分区 %d · 容量 %s%s", partition.DiskNumber, name, partition.PartitionNumber, formatBytes(partition.Size), system)
+	return fmt.Sprintf("磁盘 %d：%s\r\n磁盘容量 %s · 接口 %s · 分区表 %s · 序列号 %s\r\n该磁盘上的卷：%s\r\n所选 EFI 分区：分区 %d · %s · %s · %s",
+		partition.DiskNumber, name, formatBytes(partition.DiskSize), busType, style, serial,
+		volumes, partition.PartitionNumber, formatBytes(partition.Size), fileSystem, efiState)
 }
 
 func mountEFI(partition efiPartition, drive string) (string, error) {

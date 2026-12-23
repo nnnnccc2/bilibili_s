@@ -31,6 +31,7 @@ const (
 	cbGetCurSel         = 0x0147
 	cbResetContent      = 0x014B
 	cbSetCurSel         = 0x014E
+	cbSetDroppedWidth   = 0x0160
 	cbnSelChange        = 1
 	lbsNotify           = 0x0001
 	lbsNoIntegralHeight = 0x0100
