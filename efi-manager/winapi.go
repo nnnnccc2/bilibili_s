@@ -64,6 +64,7 @@ const (
 	idUploadedList
 	idDeleteFolderButton
 	idLogEdit
+	idLocalEFIButton
 )
 
 var (

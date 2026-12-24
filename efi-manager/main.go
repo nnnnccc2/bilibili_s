@@ -42,6 +42,7 @@ type application struct {
 	uploadButton       uintptr
 	uploadedList       uintptr
 	deleteFolderButton uintptr
+	localEFIButton     uintptr
 	logEdit            uintptr
 	partitions         []efiPartition
 	root               string
@@ -53,6 +54,8 @@ type application struct {
 	busy               bool
 	enumBusy           bool
 	enumShowResult     bool
+	enumStart          time.Time
+	enumTick           int
 	initErr            error
 	logText            string
 	results            chan uploadResult
@@ -210,6 +213,7 @@ func windowProcedure(hwnd uintptr, message uint32, wParam, lParam uintptr) uintp
 			app.finishEnumeration(result)
 		default:
 		}
+		app.tickEnumerationProgress()
 		return 0
 	case wmClose:
 		if app.busy {
@@ -261,6 +265,10 @@ func (app *application) createControls() error {
 		return err
 	}
 	app.mountButton, err = create("BUTTON", "挂载 / 打开 EFI", wsChild|wsVisible|wsTabStop, 0, 245, 116, 150, 34, idMountButton)
+	if err != nil {
+		return err
+	}
+	app.localEFIButton, err = create("BUTTON", "挂载本机 EFI", wsChild|wsVisible|wsTabStop, 0, 405, 116, 150, 34, idLocalEFIButton)
 	if err != nil {
 		return err
 	}
@@ -366,6 +374,8 @@ func (app *application) refreshPartitions(showResult bool) {
 	}
 	app.enumBusy = true
 	app.enumShowResult = showResult
+	app.enumStart = time.Now()
+	app.enumTick = -1
 	app.setText(app.detailsLabel, "正在检测 EFI 分区，请稍候…")
 	app.partitions = nil
 	sendMessage.Call(app.partitionCombo, cbResetContent, 0, 0)
@@ -478,6 +488,8 @@ func (app *application) handleCommand(id, notification uint16) {
 		app.refreshPartitions(true)
 	case idMountButton:
 		app.mount()
+	case idLocalEFIButton:
+		app.mountLocalEFI()
 	case idSourceBrowse:
 		app.chooseSourceFolder()
 	case idUploadButton:
@@ -509,13 +521,74 @@ func (app *application) mount() {
 	}
 	logLine("挂载成功：%s", root)
 	app.root = root
+	app.applyMount(partition, root)
+	showMessage(app.hwnd, "已打开以下 EFI 分区：\r\n\r\n"+app.getText(app.statusLabel)+"\r\n\r\n下一步可选择要上传的文件夹。", "挂载成功", mbOK|mbIconInfo)
+}
+
+func (app *application) applyMount(partition efiPartition, root string) {
+	app.root = root
 	app.volume = queryVolumeInfo(root, partition)
-	status := fmt.Sprintf("已打开：磁盘 %d · 分区 %d · %s · %s · %s · 可用 %s / 共 %s", partition.DiskNumber, partition.PartitionNumber, partition.DiskName, root, app.volume.fileSystem, formatBytes(app.volume.free), formatBytes(app.volume.total))
+	status := fmt.Sprintf("已打开：%s · %s · 可用 %s / 共 %s", root, app.volume.fileSystem, formatBytes(app.volume.free), formatBytes(app.volume.total))
+	if partition.DiskNumber >= 0 {
+		status = fmt.Sprintf("已打开：磁盘 %d · 分区 %d · %s · %s · %s · 可用 %s / 共 %s", partition.DiskNumber, partition.PartitionNumber, partition.DiskName, root, app.volume.fileSystem, formatBytes(app.volume.free), formatBytes(app.volume.total))
+	}
 	app.setText(app.statusLabel, status)
 	app.appendLog("EFI 分区已打开：" + status)
+	logLine("已打开 %s（卷标识 %s）", root, app.volume.key)
 	app.refreshUploadedFolders()
 	app.updateControls()
-	showMessage(app.hwnd, "已打开以下 EFI 分区：\r\n\r\n"+status+"\r\n\r\n下一步可选择要上传的文件夹。", "挂载成功", mbOK|mbIconInfo)
+}
+
+func firstFreeDriveLetter() string {
+	mask, _, _ := getLogicalDrives.Call()
+	if mask == 0 {
+		return ""
+	}
+	for letter := byte('D'); letter <= 'Z'; letter++ {
+		if mask&(1<<uint(letter-'A')) == 0 {
+			return string(letter)
+		}
+	}
+	return ""
+}
+
+func (app *application) mountLocalEFI() {
+	if app.root != "" || app.busy {
+		return
+	}
+	drive := strings.ToUpper(strings.TrimSpace(app.getText(app.driveCombo)))
+	if drive == "" {
+		drive = firstFreeDriveLetter()
+	}
+	if drive == "" {
+		showMessage(app.hwnd, "D 到 Z 之间没有空闲盘符，无法挂载。", "无法挂载", mbOK|mbIconError)
+		return
+	}
+	partition := efiPartition{DiskNumber: -1, DiskName: "当前 Windows 系统 EFI", IsSystem: true}
+	logLine("请求挂载本机系统 EFI 到 %s:", drive)
+	app.appendLog("正在挂载本机系统 EFI 到 " + drive + ": …")
+	root, err := mountEFI(partition, drive)
+	if err != nil {
+		logLine("挂载本机 EFI 失败：%v", err)
+		app.appendLog("挂载本机 EFI 失败：" + err.Error())
+		showMessage(app.hwnd, err.Error(), "挂载失败", mbOK|mbIconError)
+		return
+	}
+	logLine("挂载本机 EFI 成功：%s", root)
+	app.applyMount(partition, root)
+	showMessage(app.hwnd, "已挂载当前 Windows 的 EFI 分区：\r\n\r\n"+app.getText(app.statusLabel)+"\r\n\r\n可继续选择文件夹上传。", "挂载成功", mbOK|mbIconInfo)
+}
+
+func (app *application) tickEnumerationProgress() {
+	if !app.enumBusy {
+		return
+	}
+	seconds := int(time.Since(app.enumStart).Seconds())
+	if seconds == app.enumTick {
+		return
+	}
+	app.enumTick = seconds
+	app.setText(app.detailsLabel, fmt.Sprintf("正在检测 EFI 分区… 已用 %d 秒\r\n（若长时间无响应，点击“挂载本机 EFI”可直接挂载当前系统的 EFI 分区）", seconds))
 }
 
 func (app *application) chooseSourceFolder() {
@@ -697,6 +770,7 @@ func (app *application) updateControls() {
 	enableWindow.Call(app.refreshButton, boolParameter(preMount))
 	enableWindow.Call(app.driveCombo, boolParameter(preMount && hasPartition && partition.DriveLetter == "" && app.freeDriveCount > 0))
 	enableWindow.Call(app.mountButton, boolParameter(preMount && hasPartition && (partition.DriveLetter != "" || app.freeDriveCount > 0)))
+	enableWindow.Call(app.localEFIButton, boolParameter(preMount))
 	enableWindow.Call(app.sourceBrowse, boolParameter(!app.busy))
 	enableWindow.Call(app.uploadButton, boolParameter(mounted))
 	selection, _, _ := sendMessage.Call(app.uploadedList, lbGetCurSel, 0, 0)

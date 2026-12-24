@@ -3,7 +3,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,9 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -49,83 +50,175 @@ type uploadPlan struct {
 }
 
 const powershellEFIPartitionQuery = `
-$ErrorActionPreference = 'Stop'
-$systemDriveLetter = ''
-if ($env:SystemDrive) { $systemDriveLetter = $env:SystemDrive.TrimEnd(':') }
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+$ErrorActionPreference = 'SilentlyContinue'
+$systemDrive = ''
+if ($env:SystemDrive) { $systemDrive = $env:SystemDrive.TrimEnd(':') }
 $systemDisk = -1
-if ($systemDriveLetter) {
-    try {
-        $systemPartition = Get-Partition -DriveLetter $systemDriveLetter -ErrorAction Stop
-        $systemDisk = [int]$systemPartition.DiskNumber
-    } catch { $systemDisk = -1 }
+if ($systemDrive) {
+    $systemPartition = Get-Partition -DriveLetter $systemDrive
+    if ($systemPartition) { $systemDisk = [int]$systemPartition.DiskNumber }
 }
-$partitions = @(Get-Partition | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' })
-$items = @($partitions | ForEach-Object {
-    $disk = Get-Disk -Number $_.DiskNumber -ErrorAction SilentlyContinue
-    $volume = Get-Volume -Partition $_ -ErrorAction SilentlyContinue
-    $volumePath = [string]$volume.Path
-    if (-not $volumePath) {
-        $volumePath = [string]($_.AccessPaths | Where-Object { $_ -like '\\?\Volume{*}' } | Select-Object -First 1)
+$volumes = @(Get-Volume)
+$disks = @(Get-Disk)
+$parts = @(Get-Partition)
+$volumeByPath = @{}
+foreach ($v in $volumes) {
+    if ($v.Path) {
+        $key = ([string]$v.Path).TrimEnd('\').ToLower()
+        $volumeByPath[$key] = $v
+    }
+}
+$items = @()
+foreach ($p in $parts) {
+    if ($p.GptType -ne '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}') { continue }
+    $disk = $disks | Where-Object { [int]$_.Number -eq [int]$p.DiskNumber } | Select-Object -First 1
+    $volumePath = ''
+    foreach ($ap in @($p.AccessPaths)) {
+        $candidate = [string]$ap
+        if ($candidate -like '\\?\Volume{*') { $volumePath = $candidate; break }
+    }
+    $volume = $null
+    if ($volumePath) {
+        $volumeKey = $volumePath.TrimEnd('\').ToLower()
+        if ($volumeByPath.ContainsKey($volumeKey)) { $volume = $volumeByPath[$volumeKey] }
     }
     $volumeTexts = @()
-    foreach ($sibling in @(Get-Partition -DiskNumber $_.DiskNumber -ErrorAction SilentlyContinue)) {
+    foreach ($sibling in @($parts | Where-Object { [int]$_.DiskNumber -eq [int]$p.DiskNumber })) {
         if ($sibling.DriveLetter) {
-            $siblingVolume = Get-Volume -Partition $sibling -ErrorAction SilentlyContinue
-            $label = ''
-            if ($siblingVolume -and $siblingVolume.FileSystemLabel) { $label = [string]$siblingVolume.FileSystemLabel }
             $entry = ([string]$sibling.DriveLetter) + ':'
-            if ($label) { $entry = $entry + ' ' + $label }
-            if ($sibling.DriveLetter -eq $systemDriveLetter) { $entry = $entry + ' (系统盘)' }
+            $siblingPath = ''
+            foreach ($sap in @($sibling.AccessPaths)) {
+                $sc = [string]$sap
+                if ($sc -like '\\?\Volume{*') { $siblingPath = $sc; break }
+            }
+            if ($siblingPath) {
+                $siblingKey = $siblingPath.TrimEnd('\').ToLower()
+                if ($volumeByPath.ContainsKey($siblingKey)) {
+                    $siblingVolume = $volumeByPath[$siblingKey]
+                    if ($siblingVolume.FileSystemLabel) { $entry = $entry + ' ' + [string]$siblingVolume.FileSystemLabel }
+                }
+            }
+            if ([string]$sibling.DriveLetter -eq $systemDrive) { $entry = $entry + ' (系统盘)' }
             $volumeTexts += $entry
         }
     }
-    [PSCustomObject]@{
-        DiskNumber = [int]$_.DiskNumber
-        PartitionNumber = [int]$_.PartitionNumber
+    $fileSystem = ''
+    $freeSpace = 0
+    if ($volume) {
+        $fileSystem = [string]$volume.FileSystem
+        $freeSpace = [uint64]$volume.SizeRemaining
+    }
+    $items += [PSCustomObject]@{
+        DiskNumber = [int]$p.DiskNumber
+        PartitionNumber = [int]$p.PartitionNumber
         DiskName = [string]$disk.FriendlyName
         DiskSerial = [string]$disk.SerialNumber
         DiskSize = [uint64]$disk.Size
         BusType = [string]$disk.BusType
         PartitionStyle = [string]$disk.PartitionStyle
-        Size = [uint64]$_.Size
-        DriveLetter = [string]$_.DriveLetter
-        FileSystem = [string]$volume.FileSystem
-        FreeSpace = [uint64]$volume.SizeRemaining
+        Size = [uint64]$p.Size
+        DriveLetter = [string]$p.DriveLetter
+        FileSystem = $fileSystem
+        FreeSpace = $freeSpace
         VolumePath = $volumePath
-        IsSystem = [bool]$_.IsSystem
-        IsWindowsDisk = ([int]$_.DiskNumber -eq $systemDisk)
+        IsSystem = [bool]$p.IsSystem
+        IsWindowsDisk = ([int]$p.DiskNumber -eq $systemDisk)
         DiskVolumes = @($volumeTexts)
     }
-})
+}
 ConvertTo-Json -InputObject @($items) -Compress -Depth 5
 `
 
-func enumerateEFIPartitions() ([]efiPartition, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", powershellEFIPartitionQuery)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	output, err := cmd.CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
-		return nil, fmt.Errorf("检测 EFI 分区超时")
-	}
-	if err != nil {
-		detail := strings.TrimSpace(decodeOEMOutput(output))
-		if detail != "" {
-			return nil, fmt.Errorf("检测 EFI 分区失败：%s", detail)
-		}
-		return nil, fmt.Errorf("检测 EFI 分区失败：%w", err)
-	}
+type detectTimeoutError struct{}
 
-	text := strings.TrimSpace(decodeOEMOutput(output))
+func (detectTimeoutError) Error() string {
+	return "检测 EFI 分区超时。可直接点击“挂载本机 EFI”跳过检测。"
+}
+
+func enumerateEFIPartitions() ([]efiPartition, error) {
+	started := time.Now()
+	output, err := runPowerShellCapture(powershellEFIPartitionQuery, 20*time.Second)
+	logLine("PowerShell 检测耗时 %v", time.Since(started).Round(time.Millisecond))
+	if err != nil {
+		return nil, err
+	}
+	text := strings.TrimSpace(decodeTextOutput(output))
 	if text == "" || text == "null" {
 		return []efiPartition{}, nil
 	}
 	var partitions []efiPartition
 	if err := json.Unmarshal([]byte(text), &partitions); err != nil {
-		return nil, fmt.Errorf("无法解析 EFI 分区信息：%w", err)
+		snippet := text
+		if len(snippet) > 300 {
+			snippet = snippet[:300]
+		}
+		return nil, fmt.Errorf("无法解析检测结果：%w（返回内容：%s）", err, snippet)
 	}
 	return partitions, nil
+}
+
+func runPowerShellCapture(script string, timeout time.Duration) ([]byte, error) {
+	outputFile, err := os.CreateTemp("", "efi-parts-*.json")
+	if err != nil {
+		return nil, fmt.Errorf("无法创建临时文件：%w", err)
+	}
+	outputPath := outputFile.Name()
+	outputFile.Close()
+	defer os.Remove(outputPath)
+
+	sink, err := os.OpenFile(outputPath, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("无法写入临时文件：%w", err)
+	}
+
+	cmd := exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	cmd.Stdout = sink
+	cmd.Stderr = sink
+	if err := cmd.Start(); err != nil {
+		sink.Close()
+		return nil, fmt.Errorf("无法启动 PowerShell：%w", err)
+	}
+	logLine("PowerShell 已启动，PID=%d", cmd.Process.Pid)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+
+	select {
+	case err = <-done:
+	case <-time.After(timeout):
+		logLine("PowerShell 超时，强制结束进程树 PID=%d", cmd.Process.Pid)
+		killProcessTree(cmd.Process.Pid)
+		<-done
+		sink.Close()
+		return nil, detectTimeoutError{}
+	}
+	sink.Close()
+
+	data, readErr := os.ReadFile(outputPath)
+	if readErr != nil {
+		return nil, fmt.Errorf("无法读取检测结果：%w", readErr)
+	}
+	if err != nil && len(strings.TrimSpace(string(data))) == 0 {
+		return nil, fmt.Errorf("PowerShell 执行失败：%w", err)
+	}
+	return data, nil
+}
+
+func killProcessTree(pid int) {
+	cmd := exec.Command("taskkill.exe", "/PID", strconv.Itoa(pid), "/T", "/F")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	_ = cmd.Run()
+}
+
+func decodeTextOutput(data []byte) string {
+	if utf8.Valid(data) {
+		return string(data)
+	}
+	return decodeOEMOutput(data)
 }
 
 func (partition efiPartition) summary() string {
@@ -263,7 +356,7 @@ func queryVolumeInfo(root string, partition efiPartition) volumeInfo {
 		uintptr(len(fileSystemName)),
 	)
 	if result != 0 {
-		info.key += fmt.Sprintf("|volume-%08X", serial)
+		info.key = fmt.Sprintf("volume-%08X", serial)
 		info.fileSystem = syscall.UTF16ToString(fileSystemName)
 	}
 
