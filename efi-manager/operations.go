@@ -363,7 +363,7 @@ func queryVolumeInfo(root string, partition efiPartition) volumeInfo {
 		info.key = fmt.Sprintf("disk-%d-partition-%d", partition.DiskNumber, partition.PartitionNumber)
 	}
 
-	rootText := syscall.StringToUTF16Ptr(root)
+	rootText := syscall.StringToUTF16Ptr(cleanText(root))
 	volumeName := make([]uint16, 261)
 	fileSystemName := make([]uint16, 261)
 	var serial uint32
