@@ -109,6 +109,8 @@ foreach ($p in $parts) {
         $fileSystem = [string]$volume.FileSystem
         $freeSpace = [uint64]$volume.SizeRemaining
     }
+    $driveLetter = ''
+    if ($p.DriveLetter) { $driveLetter = [string]$p.DriveLetter }
     $items += [PSCustomObject]@{
         DiskNumber = [int]$p.DiskNumber
         PartitionNumber = [int]$p.PartitionNumber
@@ -118,7 +120,7 @@ foreach ($p in $parts) {
         BusType = [string]$disk.BusType
         PartitionStyle = [string]$disk.PartitionStyle
         Size = [uint64]$p.Size
-        DriveLetter = [string]$p.DriveLetter
+        DriveLetter = $driveLetter
         FileSystem = $fileSystem
         FreeSpace = $freeSpace
         VolumePath = $volumePath
@@ -155,7 +157,27 @@ func enumerateEFIPartitions() ([]efiPartition, error) {
 		}
 		return nil, fmt.Errorf("无法解析检测结果：%w（返回内容：%s）", err, snippet)
 	}
+	for index := range partitions {
+		partitions[index].DiskName = cleanText(partitions[index].DiskName)
+		partitions[index].DiskSerial = cleanText(partitions[index].DiskSerial)
+		partitions[index].BusType = cleanText(partitions[index].BusType)
+		partitions[index].PartitionStyle = cleanText(partitions[index].PartitionStyle)
+		partitions[index].FileSystem = cleanText(partitions[index].FileSystem)
+		partitions[index].DriveLetter = strings.TrimSpace(cleanText(partitions[index].DriveLetter))
+		partitions[index].VolumePath = cleanText(partitions[index].VolumePath)
+		for volumeIndex := range partitions[index].DiskVolumes {
+			partitions[index].DiskVolumes[volumeIndex] = cleanText(partitions[index].DiskVolumes[volumeIndex])
+		}
+	}
 	return partitions, nil
+}
+
+// cleanText 去掉 NUL 等会破坏 Win32 宽字符串转换的字符。
+func cleanText(value string) string {
+	if strings.IndexByte(value, 0) < 0 {
+		return value
+	}
+	return strings.ReplaceAll(value, "\x00", "")
 }
 
 func runPowerShellCapture(script string, timeout time.Duration) ([]byte, error) {

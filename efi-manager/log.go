@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const buildVersion = "v2.1"
+const buildVersion = "v2.3"
 
 var logPath = resolveLogPath()
 

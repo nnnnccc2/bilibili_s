@@ -115,7 +115,7 @@ func runUI() error {
 	}
 	currentApp = app
 
-	className := syscall.StringToUTF16Ptr("EFIManagerMainWindow")
+	className := utf16Pointer("EFIManagerMainWindow")
 	cursor, _, _ := loadCursor.Call(0, 32512)
 	icon, _, _ := loadIcon.Call(0, 32512)
 	class := wndClassEx{
@@ -135,7 +135,7 @@ func runUI() error {
 	}
 	logLine("窗口类注册成功")
 
-	title := syscall.StringToUTF16Ptr("EFI 文件夹管理工具 " + buildVersion + "（磁盘识别版）")
+	title := utf16Pointer("EFI 文件夹管理工具 " + buildVersion + "（磁盘识别版）")
 	hwnd, _, err := createWindowEx.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
@@ -345,8 +345,8 @@ func (app *application) createControls() error {
 }
 
 func (app *application) createControl(className, text string, style uint32, exStyle uint32, x, y, width, height, id int) (uintptr, error) {
-	classText := syscall.StringToUTF16Ptr(className)
-	windowText := syscall.StringToUTF16Ptr(text)
+	classText := utf16Pointer(className)
+	windowText := utf16Pointer(text)
 	hwnd, _, err := createWindowEx.Call(
 		uintptr(exStyle),
 		uintptr(unsafe.Pointer(classText)),
@@ -411,7 +411,7 @@ func (app *application) finishEnumeration(result partitionResult) {
 	app.partitions = result.items
 	selected := 0
 	for index, partition := range result.items {
-		text := syscall.StringToUTF16Ptr(partition.summary())
+		text := utf16Pointer(partition.summary())
 		sendMessage.Call(app.partitionCombo, cbAddString, 0, uintptr(unsafe.Pointer(text)))
 		if partition.IsSystem {
 			selected = index
@@ -444,7 +444,7 @@ func (app *application) populateDriveLetters() {
 		if mask&(1<<uint(letter-'A')) != 0 {
 			continue
 		}
-		text := syscall.StringToUTF16Ptr(string(letter))
+		text := utf16Pointer(string(letter))
 		sendMessage.Call(app.driveCombo, cbAddString, 0, uintptr(unsafe.Pointer(text)))
 		if letter == 'S' {
 			selected = app.freeDriveCount
@@ -714,7 +714,7 @@ func (app *application) refreshUploadedFolders() {
 		}
 		app.visibleHistory = append(app.visibleHistory, index)
 		text := fmt.Sprintf("%s    （%s 上传）", record.RelativePath, record.UploadedAt.Format("2006-01-02 15:04"))
-		value := syscall.StringToUTF16Ptr(text)
+		value := utf16Pointer(text)
 		sendMessage.Call(app.uploadedList, lbAddString, 0, uintptr(unsafe.Pointer(value)))
 	}
 }
@@ -787,7 +787,7 @@ func (app *application) appendLog(text string) {
 }
 
 func (app *application) setText(hwnd uintptr, text string) {
-	value := syscall.StringToUTF16Ptr(text)
+	value := utf16Pointer(text)
 	setWindowText.Call(hwnd, uintptr(unsafe.Pointer(value)))
 }
 
@@ -799,7 +799,7 @@ func (app *application) getText(hwnd uintptr) string {
 }
 
 func browseForFolder(owner uintptr, title string) (string, error) {
-	titleText := syscall.StringToUTF16Ptr(title)
+	titleText := utf16Pointer(title)
 	displayName := make([]uint16, 260)
 	info := browseInfo{
 		owner:       owner,
@@ -827,9 +827,15 @@ func boolParameter(value bool) uintptr {
 	return 0
 }
 
+// utf16Pointer 与 syscall.StringToUTF16Ptr 等价，但会先剔除 NUL，
+// 避免 "string with NUL passed to StringToUTF16" 导致进程崩溃。
+func utf16Pointer(text string) *uint16 {
+	return syscall.StringToUTF16Ptr(cleanText(text))
+}
+
 func showMessage(owner uintptr, text, caption string, flags uint32) uintptr {
-	textPointer := syscall.StringToUTF16Ptr(text)
-	captionPointer := syscall.StringToUTF16Ptr(caption)
+	textPointer := utf16Pointer(text)
+	captionPointer := utf16Pointer(caption)
 	result, _, _ := messageBox.Call(owner, uintptr(unsafe.Pointer(textPointer)), uintptr(unsafe.Pointer(captionPointer)), uintptr(flags))
 	return result
 }
