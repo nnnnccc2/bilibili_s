@@ -21,6 +21,11 @@ type uploadResult struct {
 	err   error
 }
 
+type partitionResult struct {
+	items []efiPartition
+	err   error
+}
+
 type application struct {
 	instance           uintptr
 	hwnd               uintptr
@@ -46,40 +51,64 @@ type application struct {
 	historyErr         error
 	visibleHistory     []int
 	busy               bool
+	enumBusy           bool
+	enumShowResult     bool
 	initErr            error
 	logText            string
 	results            chan uploadResult
+	partitionsCh       chan partitionResult
 }
 
 var currentApp *application
 
 func main() {
+	logLine("===== 启动 %s =====", buildVersion)
+	logLine("日志文件：%s", logPath)
+	defer func() {
+		if value := recover(); value != nil {
+			logPanic("main", value)
+			showMessage(0, fmt.Sprintf("程序发生异常：%v\r\n\r\n诊断日志：%s", value, logPath), "启动失败", mbOK|mbIconError)
+		}
+	}()
+
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+
 	admin, _, _ := isUserAnAdmin.Call()
+	logLine("管理员权限检查结果：%v", admin)
 	if admin == 0 {
 		showMessage(0, "此程序需要管理员权限。请右键程序并选择“以管理员身份运行”。", "权限不足", mbOK|mbIconError)
 		return
 	}
 	hresult, _, _ := coInitializeEx.Call(0, 2)
+	logLine("CoInitializeEx 返回值：0x%08X", uint32(hresult))
 	if int32(hresult) < 0 {
 		showMessage(0, fmt.Sprintf("初始化系统组件失败：0x%08X", uint32(hresult)), "启动失败", mbOK|mbIconError)
 		return
 	}
 	defer coUninitialize.Call()
+	logLine("进入界面主循环")
 	if err := runUI(); err != nil {
+		logLine("runUI 返回错误：%v", err)
 		showMessage(0, err.Error(), "启动失败", mbOK|mbIconError)
 	}
+	logLine("===== 正常退出 =====")
 }
 
 func runUI() error {
 	instance, _, _ := getModuleHandle.Call(0)
+	logLine("窗口实例句柄：0x%X", instance)
 	history, historyErr := loadUploadHistory()
+	if historyErr != nil {
+		logLine("加载上传记录失败：%v", historyErr)
+	}
+	logLine("已加载上传记录 %d 条", len(history))
 	app := &application{
-		instance:   instance,
-		history:    history,
-		historyErr: historyErr,
-		results:    make(chan uploadResult, 1),
+		instance:     instance,
+		history:      history,
+		historyErr:   historyErr,
+		results:      make(chan uploadResult, 1),
+		partitionsCh: make(chan partitionResult, 1),
 	}
 	currentApp = app
 
@@ -98,10 +127,12 @@ func runUI() error {
 	}
 	class.size = uint32(unsafe.Sizeof(class))
 	if registered, _, err := registerClassEx.Call(uintptr(unsafe.Pointer(&class))); registered == 0 {
+		logLine("注册窗口类失败：%v", err)
 		return fmt.Errorf("注册窗口类失败：%v", err)
 	}
+	logLine("窗口类注册成功")
 
-	title := syscall.StringToUTF16Ptr("EFI 文件夹管理工具 v2（磁盘识别版）")
+	title := syscall.StringToUTF16Ptr("EFI 文件夹管理工具 " + buildVersion + "（磁盘识别版）")
 	hwnd, _, err := createWindowEx.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
@@ -118,10 +149,13 @@ func runUI() error {
 	)
 	if hwnd == 0 {
 		if app.initErr != nil {
+			logLine("创建控件失败：%v", app.initErr)
 			return app.initErr
 		}
+		logLine("创建主窗口失败：%v", err)
 		return fmt.Errorf("创建主窗口失败：%v", err)
 	}
+	logLine("主窗口创建成功：0x%X", hwnd)
 	app.hwnd = hwnd
 	showWindow.Call(hwnd, swShow)
 	updateWindow.Call(hwnd)
@@ -143,6 +177,12 @@ func runUI() error {
 }
 
 func windowProcedure(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
+	defer func() {
+		if value := recover(); value != nil {
+			logPanic(fmt.Sprintf("windowProcedure(msg=0x%X)", message), value)
+		}
+	}()
+
 	app := currentApp
 	if app == nil {
 		result, _, _ := defWindowProc.Call(hwnd, uintptr(message), wParam, lParam)
@@ -163,6 +203,11 @@ func windowProcedure(hwnd uintptr, message uint32, wParam, lParam uintptr) uintp
 		select {
 		case result := <-app.results:
 			app.finishUpload(result)
+		default:
+		}
+		select {
+		case result := <-app.partitionsCh:
+			app.finishEnumeration(result)
 		default:
 		}
 		return 0
@@ -280,13 +325,14 @@ func (app *application) createControls() error {
 		return err
 	}
 
-	app.logText = "v2 已启动。下拉框显示磁盘型号与该盘所有盘符（含系统盘），据此确认目标硬盘。"
+	app.logText = buildVersion + " 已启动。诊断日志：" + logPath
 	app.setText(app.logEdit, app.logText)
 	if app.historyErr != nil {
 		app.appendLog(app.historyErr.Error())
 	}
 	app.updateControls()
 	setTimer.Call(app.hwnd, 1, 100, 0)
+	logLine("控件创建完成")
 	return nil
 }
 
@@ -315,33 +361,53 @@ func (app *application) createControl(className, text string, style uint32, exSt
 }
 
 func (app *application) refreshPartitions(showResult bool) {
-	if app.root != "" || app.busy {
+	if app.root != "" || app.busy || app.enumBusy {
 		return
 	}
+	app.enumBusy = true
+	app.enumShowResult = showResult
 	app.setText(app.detailsLabel, "正在检测 EFI 分区，请稍候…")
 	app.partitions = nil
 	sendMessage.Call(app.partitionCombo, cbResetContent, 0, 0)
 	app.populateDriveLetters()
-	partitions, err := enumerateEFIPartitions()
-	if err != nil {
+	app.updateControls()
+	logLine("开始后台检测 EFI 分区")
+	go func() {
+		defer func() {
+			if value := recover(); value != nil {
+				logPanic("enumerateEFIPartitions", value)
+				app.partitionsCh <- partitionResult{err: fmt.Errorf("检测分区时发生异常：%v", value)}
+			}
+		}()
+		items, err := enumerateEFIPartitions()
+		app.partitionsCh <- partitionResult{items: items, err: err}
+	}()
+}
+
+func (app *application) finishEnumeration(result partitionResult) {
+	app.enumBusy = false
+	showResult := app.enumShowResult
+	if result.err != nil {
+		logLine("检测 EFI 分区失败：%v", result.err)
 		app.setText(app.detailsLabel, "EFI 分区检测失败。")
-		app.appendLog(err.Error())
+		app.appendLog(result.err.Error())
 		if showResult {
-			showMessage(app.hwnd, err.Error(), "检测失败", mbOK|mbIconError)
+			showMessage(app.hwnd, result.err.Error(), "检测失败", mbOK|mbIconError)
 		}
 		app.updateControls()
 		return
 	}
-	app.partitions = partitions
+	logLine("检测到 %d 个 EFI 分区", len(result.items))
+	app.partitions = result.items
 	selected := 0
-	for index, partition := range partitions {
+	for index, partition := range result.items {
 		text := syscall.StringToUTF16Ptr(partition.summary())
 		sendMessage.Call(app.partitionCombo, cbAddString, 0, uintptr(unsafe.Pointer(text)))
 		if partition.IsSystem {
 			selected = index
 		}
 	}
-	if len(partitions) == 0 {
+	if len(result.items) == 0 {
 		app.setText(app.detailsLabel, "未检测到 EFI 系统分区。请确认磁盘使用 GPT 分区表。")
 		app.appendLog("未检测到 EFI 系统分区")
 		if showResult {
@@ -349,7 +415,7 @@ func (app *application) refreshPartitions(showResult bool) {
 		}
 	} else {
 		sendMessage.Call(app.partitionCombo, cbSetCurSel, uintptr(selected), 0)
-		app.appendLog(fmt.Sprintf("检测到 %d 个 EFI 分区，请核对磁盘信息后选择", len(partitions)))
+		app.appendLog(fmt.Sprintf("检测到 %d 个 EFI 分区，请核对磁盘信息后选择", len(result.items)))
 		app.updatePartitionDetails()
 	}
 	app.updateControls()
@@ -433,12 +499,15 @@ func (app *application) mount() {
 	}
 	drive := strings.ToUpper(strings.TrimSpace(app.getText(app.driveCombo)))
 	app.appendLog(fmt.Sprintf("正在打开磁盘 %d 的分区 %d（%s）…", partition.DiskNumber, partition.PartitionNumber, partition.DiskName))
+	logLine("挂载请求：磁盘 %d 分区 %d 盘符 %s", partition.DiskNumber, partition.PartitionNumber, drive)
 	root, err := mountEFI(partition, drive)
 	if err != nil {
+		logLine("挂载失败：%v", err)
 		app.appendLog("挂载失败：" + err.Error())
 		showMessage(app.hwnd, err.Error(), "挂载失败", mbOK|mbIconError)
 		return
 	}
+	logLine("挂载成功：%s", root)
 	app.root = root
 	app.volume = queryVolumeInfo(root, partition)
 	status := fmt.Sprintf("已打开：磁盘 %d · 分区 %d · %s · %s · %s · 可用 %s / 共 %s", partition.DiskNumber, partition.PartitionNumber, partition.DiskName, root, app.volume.fileSystem, formatBytes(app.volume.free), formatBytes(app.volume.total))
@@ -489,6 +558,12 @@ func (app *application) startUpload() {
 	app.updateControls()
 	app.appendLog("开始上传：" + plan.source + " → " + plan.destination)
 	go func() {
+		defer func() {
+			if value := recover(); value != nil {
+				logPanic("copyFolder", value)
+				app.results <- uploadResult{plan: plan, err: fmt.Errorf("复制时发生异常：%v", value)}
+			}
+		}()
 		files, bytes, err := copyFolder(plan.source, plan.destination)
 		app.results <- uploadResult{plan: plan, files: files, bytes: bytes, err: err}
 	}()
@@ -615,7 +690,7 @@ func (app *application) deleteSelectedFolder() {
 }
 
 func (app *application) updateControls() {
-	preMount := app.root == "" && !app.busy
+	preMount := app.root == "" && !app.busy && !app.enumBusy
 	mounted := app.root != "" && !app.busy
 	partition, hasPartition := app.selectedPartition()
 	enableWindow.Call(app.partitionCombo, boolParameter(preMount))
